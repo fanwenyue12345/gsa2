@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 from einops import rearrange, repeat
+from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
@@ -282,6 +283,20 @@ class GatedSlotAttention2(nn.Module):
             return F.softmax(o.float(), dim=-1).to(dtype=o.dtype)
         return o
 
+    def _project_inputs(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        # the ten projections that read hidden_states share one GEMM on the multi-token path.
+        # single-token inference and tensor-parallel (DTensor) weights fall back to separate calls:
+        # there the per-step weight concatenation costs more than the fused GEMM saves (see CyFA #1888).
+        projections = (
+            self.q_proj, self.k_proj, self.v_proj, self.w_down, self.oja_gv_proj[0],
+            self.oja_b_proj, self.oja_c_proj, self.gdn_g_proj[0], self.gdn_b_proj, self.gdn_w_proj,
+        )
+        single_token = not self.training and not torch.is_grad_enabled() and hidden_states.shape[1] == 1
+        if single_token or any(isinstance(p.weight, DTensor) for p in projections):
+            return tuple(p(hidden_states) for p in projections)
+        fused = F.linear(hidden_states, torch.cat([p.weight for p in projections], dim=0))
+        return fused.split([p.weight.shape[0] for p in projections], dim=-1)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -340,42 +355,40 @@ class GatedSlotAttention2(nn.Module):
                     for state in (conv_state_q, conv_state_k, conv_state_v, conv_state_w)
                 )
 
+        q_in, k_in, v_in, w_in, gv_in, b1, c1, g2_in, b2, w2 = self._project_inputs(hidden_states)
+
         if self.use_short_conv:
             q, conv_state_q = self.q_conv1d(
-                x=self.q_proj(hidden_states),
+                x=q_in,
                 cache=conv_state_q,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
             )
             k, conv_state_k = self.k_conv1d(
-                x=self.k_proj(hidden_states),
+                x=k_in,
                 cache=conv_state_k,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
             )
             v, conv_state_v = self.v_conv1d(
-                x=self.v_proj(hidden_states),
+                x=v_in,
                 cache=conv_state_v,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
             )
         else:
-            q = F.silu(self.q_proj(hidden_states))
-            k = F.silu(self.k_proj(hidden_states))
-            v = F.silu(self.v_proj(hidden_states))
+            q = F.silu(q_in)
+            k = F.silu(k_in)
+            v = F.silu(v_in)
 
-        w = self.w_up(self.w_down(hidden_states))
+        w = self.w_up(w_in)
         if self.use_w_conv:
             w, conv_state_w = self.w_conv1d(x=w, cache=conv_state_w, output_final_state=use_cache, cu_seqlens=cu_seqlens)
         if self.w_scale != 1.0:
             w = w * self.w_scale
 
-        gv = self.oja_gv_proj(hidden_states)
-        b1 = self.oja_b_proj(hidden_states)
-        c1 = self.oja_c_proj(hidden_states)
-        g2 = self.gdn_g_proj(hidden_states)
-        b2 = self.gdn_b_proj(hidden_states)
-        w2 = self.gdn_w_proj(hidden_states)
+        gv = self.oja_gv_proj[1](gv_in)
+        g2 = self.gdn_g_proj[1](g2_in)
 
         q, k = (rearrange(x, "... (h d) -> ... h d", d=self.head_k_dim) for x in (q, k))
         v, w2 = (rearrange(x, "... (h d) -> ... h d", d=self.head_v_dim) for x in (v, w2))
