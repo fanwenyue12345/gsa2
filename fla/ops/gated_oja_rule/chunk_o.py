@@ -181,20 +181,18 @@ def chunk_oja_fwd_intra(
     b_o *= exp(b_g - b_gn[None, :])
 
     o_i = tl.arange(0, BC)
-    o_A = (bos + i_t * BT + i_i * BC + tl.arange(0, BC)) * HQ*BT + i_hq * BT + i_i * BC
-    m_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        p_vj = v + (bos + i_t * BT + i_i * BC + j) * H*V + i_h * V + o_v
-        p_gvj = gv + (bos + i_t * BT + i_i * BC + j) * H*V + i_h * V + o_v
-        # [BC,]
-        b_A = tl.load(A + o_A + j, mask=m_A, other=0)
-        # [BV,]
-        b_v = tl.load(p_vj, mask=m_v, other=0).to(tl.float32)
-        b_gv = tl.load(p_gvj, mask=m_v, other=0).to(tl.float32)
-        # [BC, BV]
-        b_vg = b_v[None, :] * exp(b_g - b_gv[None, :])
-        # avoid 0 * inf = inf
-        b_o += tl.where(o_i[:, None] >= j, b_A[:, None] * b_vg, 0.)
+    m_A = (i_t * BT + i_i * BC + o_i) < T
+    # the diagonal block of A, [BC, BC]: row = output token, column = source token
+    p_Ad = A + (bos*HQ + i_hq) * BT + o_r[:, None] * (HQ*BT) + (i_i * BC + o_i)[None, :]
+    b_Ad = tl.load(p_Ad, mask=m_A[:, None], other=0.0)
+    b_Ad = tl.where(o_i[:, None] >= o_i[None, :], b_Ad, 0.)
+    # anchor the block's decay on its first row, as the off-diagonal blocks do, so a single
+    # dot replaces the row-serial accumulation over BC source tokens
+    p_v = v + (bos*H + i_h) * V + o_r[:, None] * (H*V) + o_v[None, :]
+    b_v = tl.load(p_v, mask=m_rv, other=0.0).to(tl.float32)
+    # padded rows carry g = 0, so mask them before the exponent can overflow
+    b_vg = tl.where(m_rv, b_v * exp(b_gn[None, :] - b_g), 0.)
+    b_o += tl.dot(b_Ad.to(tl.float32), b_vg, input_precision='ieee') * tl.where(m_rv, exp(b_g - b_gn[None, :]), 0.)
     p_o = o + (bos*HQ + i_hq) * V + o_r[:, None] * (HQ*V) + o_v[None, :]
     b_o += tl.load(p_o, mask=m_rv, other=0.0)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_rv)
