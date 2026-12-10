@@ -643,24 +643,17 @@ def chunk_oja_bwd_kernel_dv_o(
     b_dv = b_dvg * exp(b_gn[None, :] - b_gv)
 
     o_i = tl.arange(0, BC)
-    o_c = i_i * BC + tl.arange(0, BC)
-
-    p_g = g + (bos + i_t * BT + i_i * BC) * H*V + i_h * V + o_v
-    p_A = A + (bos + i_t*BT + i_i*BC) * H*BT + i_h * BT + o_c
-    p_do = do + (bos + i_t*BT + i_i*BC) * H*V + i_h * V + o_v
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        # [BC,]
-        b_A = tl.load(p_A)
-        # [BV,]
-        b_g = tl.load(p_g, mask=m_v, other=0)
-        b_do = tl.load(p_do, mask=m_v, other=0)
-        # [BC, BV]
-        m_i = o_i[:, None] <= j
-        b_dv += tl.where(m_i, exp(b_g[None, :] - b_gv) * b_A[:, None] * b_do[None, :], 0.)
-
-        p_g += H * V
-        p_A += H * BT
-        p_do += H * V
+    # the diagonal block of A, [BC, BC]: row = source token, column = output token
+    p_Ad = A + (bos*H + i_h) * BT + o_r[:, None] * (H*BT) + (i_i * BC + o_i)[None, :]
+    b_Ad = tl.load(p_Ad, mask=(o_r[:, None] < T), other=0.0)
+    # keep the i <= j triangle and anchor the block's decay on its last row, so a single
+    # dot replaces the row-serial accumulation over BC source tokens
+    b_Ad = tl.where(o_i[None, :] <= o_i[:, None], b_Ad, 0.)
+    p_dor = do + (bos*H + i_h) * V + o_r[:, None] * (H*V) + o_v[None, :]
+    b_dor = tl.load(p_dor, mask=m_rv, other=0.0).to(tl.float32)
+    # padded rows carry g = 0, so mask them before the exponent can overflow
+    b_w = tl.where(m_rv, b_dor * exp(b_gv - b_gn[None, :]), 0.)
+    b_dv += tl.dot(tl.trans(b_Ad.to(tl.float32)), b_w, input_precision='ieee') * exp(b_gn[None, :] - b_gv)
     p_o = o + (bos*H+i_h)*V + o_r[:, None] * (H*V) + o_v[None, :]
     p_v = v + (bos*H+i_h)*V + o_r[:, None] * (H*V) + o_v[None, :]
     p_do = do + (bos*H+i_h)*V + o_r[:, None] * (H*V) + o_v[None, :]
