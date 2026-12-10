@@ -392,3 +392,37 @@ def test_normalization_alias(op, normalize):
     actual, actual_ht = op(q=q, k=k, v=v, gv=gv, b=b, c=c, output_final_state=True, use_qk_l2norm_in_kernel=normalize)
     assert_close('o', expected, actual, 1e-6)
     assert_close('ht', expected_ht, actual_ht, 1e-6)
+
+
+@pytest.mark.parametrize(("K", "M"), [(65, 65), (127, 128), (128, 129), (129, 127)])
+def test_chunk_wy_tile_boundaries(K: int, M: int):
+    test_chunk(
+        B=1,
+        T=65,
+        H=2,
+        K=K,
+        M=M,
+        scale=0.1,
+        dtype=torch.bfloat16,
+        q_norm=True,
+        k_norm=True,
+        use_initial_state=True,
+        output_final_state=True,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_chunk_wy_tile_dtypes(dtype: torch.dtype):
+    test_chunk(
+        B=1,
+        T=65,
+        H=2,
+        K=128,
+        M=128,
+        scale=0.1,
+        dtype=dtype,
+        q_norm=True,
+        k_norm=True,
+        use_initial_state=True,
+        output_final_state=True,
+    )

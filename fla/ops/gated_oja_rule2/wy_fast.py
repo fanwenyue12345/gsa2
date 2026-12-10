@@ -257,7 +257,8 @@ def recompute_w_u_fwd_oja2(
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = A.shape[-1]
     BK = 64
-    BV = 64
+    # a single V tile avoids the second pass for medium slot dimensions
+    BV = 128 if K <= 128 and 64 < V <= 128 and check_shared_mem() else 64
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -313,7 +314,10 @@ def prepare_wy_repr_bwd_oja2(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     CONST_TILING = 64 if check_shared_mem() else 32
+    # keep larger key dimensions tiled to limit register pressure
     BK = min(max(triton.next_power_of_2(K), 16), CONST_TILING)
+    if 64 < K <= 128 and V <= 128 and CONST_TILING == 64:
+        BK = 128
     BV = min(max(triton.next_power_of_2(V), 16), CONST_TILING)
 
     dk = torch.empty_like(k)
