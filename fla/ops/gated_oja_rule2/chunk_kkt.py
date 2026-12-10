@@ -266,27 +266,19 @@ def chunk_oja2_bwd_kernel_kkt(
             b_dk += b_dkb
 
     o_i = tl.arange(0, BC).to(tl.int64)
-    m_dA = (i_t * BT + i_i * BC + o_i) < T
-    o_dA = (i_t * BT + i_i * BC + o_i) * H*BT + i_i * BC
-    p_kj = k + (i_t * BT + i_i * BC) * H*K + o_k
-    p_gkj = g + (i_t * BT + i_i * BC) * H*K + o_k
+    # the diagonal block of dA, [BC, BC]: row = output token, column = source token
+    p_dAd = dA + o_r[:, None] * (H*BT) + (i_i * BC + o_i)[None, :]
+    b_dAd = tl.load(p_dAd, mask=m_r[:, None], other=0.0)
+    b_A = tl.where(o_i[:, None] >= o_i[None, :], b_dAd, 0.)
 
     p_k = k + o_r[:, None] * (H*K) + o_k[None, :]
     b_k = tl.load(p_k, mask=m_rk, other=0.0)
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        # [BC]
-        b_dA = tl.load(dA + o_dA + j, mask=m_dA, other=0)
-        # [BK]
-        b_kj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32)
-        b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
-        # [BC, BK]
-        m_i = o_i[:, None] >= j
-        # [BC, BK]
-        b_dkb = tl.where(m_i, b_dA[:, None] * b_kj[None, :] * exp(b_g - b_gkj[None, :]), 0.)
-        b_dk += b_dkb
-
-        p_kj += H*K
-        p_gkj += H*K
+    # anchor the block's decay on its first row, as the off-diagonal blocks do, so a single
+    # dot replaces the row-serial accumulation over the 16 source tokens
+    b_gr = tl.load(g + (i_t * BT + i_i * BC) * H*K + o_k, mask=m_k, other=0)
+    # padded rows carry g = 0, so their exponent would overflow before the dot zeroes them
+    b_rs = tl.where(m_r[:, None], exp(b_g - b_gr[None, :]), 0.)
+    b_dk += tl.dot(b_A, b_k * exp(b_gr[None, :] - b_g)) * b_rs
     # the erase gate only touches the row side, so its gradient is the pre-gate dk times k
     b_db = b_dk * b_k
     b_dk *= b_b
@@ -323,26 +315,11 @@ def chunk_oja2_bwd_kernel_kkt(
             # fp32 operands are required here to keep precision
             b_dkt = tl.dot(b_dA, b_kbg, b_dkt)
         b_dkt *= exp(b_gn[None, :] - b_g)
-    o_dA = (i_t * BT + i_i * BC) * H*BT + i_i * BC + o_i
-    p_kj = k + (i_t * BT + i_i * BC) * H*K + o_k
-    p_gkj = g + (i_t * BT + i_i * BC) * H*K + o_k
-    p_bj = b + (i_t * BT + i_i * BC) * H*K + o_k
-
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        # [BC,]
-        b_dA = tl.load(dA + o_dA + j * H*BT)
-        # [BK,]
-        b_bj = tl.load(p_bj, mask=m_k, other=0).to(tl.float32)
-        b_kbj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32) * b_bj
-        b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
-        b_kbgj = b_kbj[None, :] * exp(b_gkj[None, :] - b_g)
-        # [BC, BK]
-        m_i = o_i[:, None] <= j
-        b_dkt += tl.where(m_i, b_dA[:, None] * b_kbgj, 0.)
-
-        p_kj += H*K
-        p_gkj += H*K
-        p_bj += H*K
+    # the transposed product: keep the j >= i triangle and anchor on the block's last row,
+    # so the column scale stays bounded inside the same fp32 range as the forward blocks
+    b_gr2 = tl.load(g + (min(i_t * BT + i_i * BC + BC, T) - 1) * H*K + o_k, mask=m_k, other=0)
+    b_cs = tl.where(m_r[:, None], exp(b_g - b_gr2[None, :]), 0.)
+    b_dkt += tl.dot(tl.trans(b_A), b_k * b_b * b_cs) * exp(b_gr2[None, :] - b_g)
     b_dg = (b_dk - b_dkt) * b_k
     b_dk += b_dkt
 
