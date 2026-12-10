@@ -47,7 +47,14 @@ def chunk_oja2_fwd_kernel_kkt_inter(
 ):
     i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
-    i_i, i_j = i_c // NC, i_c % NC
+    # i_c indexes only the strictly lower-triangular block pairs, one row at a time;
+    # row r owns the r pairs (r, 0) .. (r, r-1), so its first flat index is r*(r-1)/2
+    i_i, i_j = 1, i_c
+    for r in tl.static_range(2, NC):
+        off = r * (r - 1) // 2
+        in_row = i_c >= off
+        i_i = tl.where(in_row, r, i_i)
+        i_j = tl.where(in_row, i_c - off, i_j)
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int64), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
@@ -56,8 +63,6 @@ def chunk_oja2_fwd_kernel_kkt_inter(
         bos, eos = i_b * T, i_b * T + T
 
     if i_t * BT + i_i * BC >= T:
-        return
-    if i_i <= i_j:
         return
 
     k += (bos * H + i_h) * K
@@ -388,21 +393,23 @@ def chunk_oja2_kkt_fwd(
     NC = triton.cdiv(BT, BC)
     BK = max(triton.next_power_of_2(K), 16)
     A = torch.zeros(B, T, H, BT, device=k.device, dtype=output_dtype)
-    grid = (NT, NC * NC, B * H)
-    chunk_oja2_fwd_kernel_kkt_inter[grid](
-        k=k,
-        g=gk,
-        b=b,
-        A=A,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        T=T,
-        H=H,
-        K=K,
-        BT=BT,
-        BC=BC,
-        NC=NC,
-    )
+    NPAIR = NC * (NC - 1) // 2
+    if NPAIR > 0:
+        grid = (NT, NPAIR, B * H)
+        chunk_oja2_fwd_kernel_kkt_inter[grid](
+            k=k,
+            g=gk,
+            b=b,
+            A=A,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            T=T,
+            H=H,
+            K=K,
+            BT=BT,
+            BC=BC,
+            NC=NC,
+        )
 
     grid = (NT, NC, B * H)
     chunk_oja2_fwd_kernel_kkt_intra[grid](
